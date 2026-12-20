@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Instagram Reels Poster</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      max-width: 500px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background-color: #fafafa;
+      color: #262626;
+    }
+    .card {
+      background: white;
+      padding: 1.5rem;
+      border-radius: 8px;
+      border: 1px solid #dbdbdb;
+    }
+    .form-group { margin-bottom: 1rem; }
+    label { display: block; margin-bottom: 0.5rem; font-weight: 600; }
+    input, textarea {
+      width: 100%;
+      padding: 0.5rem;
+      border: 1px solid #dbdbdb;
+      border-radius: 4px;
+      box-sizing: border-box;
+    }
+    button {
+      width: 100%;
+      padding: 0.75rem;
+      background-color: #0095f6;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #status { margin-top: 1rem; padding: 0.5rem; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Instagram Reels Poster</h2>
+    <div class="form-group">
+      <label for="accessToken">Access Token</label>
+      <input type="text" id="accessToken" placeholder="EAAG...">
+    </div>
+    <div class="form-group">
+      <label for="instagramId">Instagram User ID</label>
+      <input type="text" id="instagramId" placeholder="17841...">
+    </div>
+    <div class="form-group">
+      <label for="videoUrl">Video URL (mp4)</label>
+      <input type="url" id="videoUrl" placeholder="https://...">
+    </div>
+    <div class="form-group">
+      <label for="caption">Caption</label>
+      <textarea id="caption" rows="3" placeholder="Write a caption..."></textarea>
+    </div>
+    <button id="postBtn" onclick="handlePost()">Publish Reel</button>
+    <div id="status"></div>
+  </div>
+
+  <script>
+    async function handlePost() {
+      const token = document.getElementById('accessToken').value.trim();
+      const igId = document.getElementById('instagramId').value.trim();
+      const video = document.getElementById('videoUrl').value.trim();
+      const caption = document.getElementById('caption').value;
+      const statusDiv = document.getElementById('status');
+      const btn = document.getElementById('postBtn');
+
+      if (!token || !igId || !video) {
+        statusDiv.textContent = 'सभी ज़रूरी फ़ील्ड भरें।';
+        return;
+      }
+
+      btn.disabled = true;
+      statusDiv.textContent = 'Media container बन रहा है...';
+
+      try {
+        const createRes = await fetch(`https://graph.facebook.com/v19.0/${igId}/media`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            media_type: 'REELS',
+            video_url: video,
+            caption,
+            access_token: token
+          }).toString()
+        });
+        const createData = await createRes.json();
+        if (!createData.id) throw new Error(createData.error?.message || 'Container नहीं बन पाया।');
+
+        while (true) {
+          await new Promise(r => setTimeout(r, 5000));
+          const checkRes = await fetch(`https://graph.facebook.com/v19.0/${createData.id}?fields=status_code&access_token=${token}`);
+          const checkData = await checkRes.json();
+          if (checkData.status_code === 'FINISHED') break;
+          if (checkData.status_code === 'ERROR') throw new Error('Video processing में एरर आया।');
+        }
+
+        statusDiv.textContent = 'Reel publish हो रही है...';
+        const pubRes = await fetch(`https://graph.facebook.com/v19.0/${igId}/media_publish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            creation_id: createData.id,
+            access_token: token
+          }).toString()
+        });
+        const pubData = await pubRes.json();
+        if (!pubData.id) throw new Error(pubData.error?.message || 'Publish नहीं हो पाया।');
+
+        statusDiv.textContent = 'Reel publish हो गई! ID: ' + pubData.id;
+      } catch (err) {
+        statusDiv.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
