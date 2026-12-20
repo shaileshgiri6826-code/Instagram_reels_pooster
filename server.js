@@ -10,9 +10,14 @@ const app = express();
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+
 app.use(cors());
 app.use(express.json({ limit: "200mb" }));
 app.use(express.urlencoded({ extended: true, limit: "200mb" }));
+app.get("/",
+(req, res) => {
+  res.send("Server is running!");
+});
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
