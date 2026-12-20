@@ -1,89 +1,140 @@
-const express = require("express");
-const cors = require("cors");
-const multer = require("multer");
-const fs = require("fs");
-const path = require("path");
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const UPLOAD_DIR = path.join(__dirname, "uploads");
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static(__dirname));
-app.use("/uploads", express.static(UPLOAD_DIR));
+const uploadDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadDir)) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
 
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
-  filename: (req, file, cb) => {
-    const safeName = `${Date.now()}-${file.originalname.replace(/\s+/g, "-")}`;
+  destination: (_req, _file, cb) => cb(null, uploadDir),
+  filename: (_req, file, cb) => {
+    const safeName = `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     cb(null, safeName);
-  },
+  }
 });
-const upload = multer({ storage });
 
-const INDEX_HTML = `<!doctype html>
-<html lang="hi">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Upload App</title>
-  <style>
-    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
-    .box { border: 1px solid #ddd; border-radius: 10px; padding: 20px; }
-    button { padding: 10px 16px; cursor: pointer; }
-    pre { background: #f5f5f5; padding: 12px; border-radius: 8px; overflow: auto; }
-  </style>
-</head>
-<body>
-  <div class="box">
-    <h2>File Upload</h2>
-    <form id="uploadForm">
-      <input type="file" name="file" required />
-      <button type="submit">Upload</button>
-    </form>
-    <pre id="result"></pre>
-  </div>
-  <script>
-    const form = document.getElementById("uploadForm");
-    const result = document.getElementById("result");
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const res = await fetch("/upload", { method: "POST", body: fd });
-      const data = await res.json();
-      result.textContent = JSON.stringify(data, null, 2);
+const upload = multer({
+  storage,
+  limits: { fileSize: 200 * 1024 * 1024 } // 200 MB
+});
+
+app.use(express.json());
+app.use(express.static(__dirname));
+app.use('/uploads', express.static(uploadDir));
+
+async function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForContainerReady(apiVersion, containerId, accessToken, maxAttempts = 20) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const statusUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(containerId)}?fields=status_code&access_token=${encodeURIComponent(accessToken)}`;
+    const res = await fetch(statusUrl);
+    const data = await res.json();
+
+    if (!res.ok || data.error) {
+      throw new Error(data.error?.message || 'Failed to check media container status');
+    }
+
+    if (data.status_code === 'FINISHED') return;
+    if (data.status_code === 'ERROR') {
+      throw new Error('Instagram media processing failed');
+    }
+
+    await sleep(3000);
+  }
+  throw new Error('Media processing timed out');
+}
+
+app.post('/api/upload', upload.single('file'), async (req, res) => {
+  const uploadedFile = req.file;
+  try {
+    const {
+      userId,
+      token,
+      caption = '',
+      shareToFeed = 'true',
+      apiVersion = 'v20.0',
+      mediaType = 'REELS'
+    } = req.body;
+
+    if (!uploadedFile) {
+      return res.status(400).json({ error: 'No media file received' });
+    }
+    if (!userId || !token) {
+      return res.status(400).json({ error: 'Instagram User ID and Access Token are required' });
+    }
+
+    const baseUrl = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const publicMediaUrl = `${baseUrl}/uploads/${encodeURIComponent(uploadedFile.filename)}`;
+
+    const createUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(userId)}/media`;
+    const params = new URLSearchParams();
+    params.set('access_token', token);
+    if (caption) params.set('caption', caption);
+
+    if (mediaType === 'PHOTO') {
+      params.set('image_url', publicMediaUrl);
+    } else {
+      params.set('media_type', 'REELS');
+      params.set('video_url', publicMediaUrl);
+      params.set('share_to_feed', String(shareToFeed) === 'true' ? 'true' : 'false');
+    }
+
+    const createRes = await fetch(createUrl, {
+      method: 'POST',
+      body: params
     });
-  </script>
-</body>
-</html>`;
+    const createData = await createRes.json();
 
-app.get("/health", (req, res) => {
-  res.status(200).send("Server is running");
-});
+    if (!createRes.ok || createData.error || !createData.id) {
+      return res.status(400).json({
+        error: createData.error?.message || 'Failed to create IG media container',
+        publicMediaUrl
+      });
+    }
 
-app.post("/upload", upload.single("file"), (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: "कोई फ़ाइल नहीं मिली" });
+    if (mediaType !== 'PHOTO') {
+      await waitForContainerReady(apiVersion, createData.id, token);
+    }
+
+    const publishUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(userId)}/media_publish`;
+    const publishParams = new URLSearchParams();
+    publishParams.set('creation_id', createData.id);
+    publishParams.set('access_token', token);
+
+    const publishRes = await fetch(publishUrl, {
+      method: 'POST',
+      body: publishParams
+    });
+    const publishData = await publishRes.json();
+
+    if (!publishRes.ok || publishData.error || !publishData.id) {
+      return res.status(400).json({
+        error: publishData.error?.message || 'Failed to publish IG media'
+      });
+    }
+
+    return res.json({
+      id: publishData.id,
+      containerId: createData.id,
+      uploadedFile: uploadedFile.filename
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Server relay error' });
+  } finally {
+    if (uploadedFile && fs.existsSync(uploadedFile.path)) {
+      fs.unlink(uploadedFile.path, () => {});
+    }
   }
-  res.json({
-    message: "फ़ाइल अपलोड हो गई",
-    filename: req.file.filename,
-    url: `/uploads/${req.file.filename}`,
-  });
-});
-
-app.get("/", (req, res) => {
-  const indexPath = path.join(__dirname, "index.html");
-  if (fs.existsSync(indexPath)) {
-    return res.sendFile(indexPath);
-  }
-  res.status(200).type("html").send(INDEX_HTML);
 });
 
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`Server running on http://localhost:${PORT}`);
 });
