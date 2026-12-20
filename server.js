@@ -1,140 +1,88 @@
-const express = require('express');
-const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
+const express = require("express");
+const cors = require("cors");
+const multer = require("multer");
+const fs = require("fs");
+const path = require("path");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
 
-const uploadDir = path.join(__dirname, 'uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+const UPLOAD_DIR = path.join(__dirname, "uploads");
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+// CORS (फ्रंटएंड से fetch कॉल के लिए)
+app.use(cors());
+app.use(express.json({ limit: "200mb" }));
+app.use(express.urlencoded({ extended: true, limit: "200mb" }));
+
+// वीडियो को RAM के बजाय सीधे डिस्क पर सेव करें (100-150 MB के लिए ज़रूरी)
 const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, uploadDir),
-  filename: (_req, file, cb) => {
-    const safeName = `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
+  filename: (req, file, cb) => {
+    const safeName = `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
     cb(null, safeName);
-  }
+  },
 });
 
 const upload = multer({
   storage,
-  limits: { fileSize: 200 * 1024 * 1024 } // 200 MB
+  limits: {
+    fileSize: 300 * 1024 * 1024, // 300 MB तक की अनुमति
+  },
 });
 
-app.use(express.json());
-app.use(express.static(__dirname));
-app.use('/uploads', express.static(uploadDir));
+// सर्वर स्टेटस चेक
+app.get("/health", (req, res) => {
+  res.json({ ok: true, timeoutMs: 120000 });
+});
 
-async function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+// ID 1 से 9 के लिए वीडियो अपलोड राउट
+app.post("/api/upload/:id", upload.single("video"), async (req, res) => {
+  const slotId = Number(req.params.id);
 
-async function waitForContainerReady(apiVersion, containerId, accessToken, maxAttempts = 20) {
-  for (let i = 0; i < maxAttempts; i++) {
-    const statusUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(containerId)}?fields=status_code&access_token=${encodeURIComponent(accessToken)}`;
-    const res = await fetch(statusUrl);
-    const data = await res.json();
-
-    if (!res.ok || data.error) {
-      throw new Error(data.error?.message || 'Failed to check media container status');
+  if (!Number.isInteger(slotId) || slotId < 1 || slotId > 9) {
+    if (req.file && req.file.path) {
+      fs.unlink(req.file.path, () => {});
     }
-
-    if (data.status_code === 'FINISHED') return;
-    if (data.status_code === 'ERROR') {
-      throw new Error('Instagram media processing failed');
-    }
-
-    await sleep(3000);
+    return res.status(400).json({ ok: false, error: "ID 1 se 9 ke beech honi chahiye" });
   }
-  throw new Error('Media processing timed out');
-}
 
-app.post('/api/upload', upload.single('file'), async (req, res) => {
-  const uploadedFile = req.file;
+  if (!req.file) {
+    return res.status(400).json({ ok: false, error: "Video file nahi mili" });
+  }
+
+  const sizeMB = Number((req.file.size / (1024 * 1024)).toFixed(2));
+
   try {
-    const {
-      userId,
-      token,
-      caption = '',
-      shareToFeed = 'true',
-      apiVersion = 'v20.0',
-      mediaType = 'REELS'
-    } = req.body;
-
-    if (!uploadedFile) {
-      return res.status(400).json({ error: 'No media file received' });
-    }
-    if (!userId || !token) {
-      return res.status(400).json({ error: 'Instagram User ID and Access Token are required' });
-    }
-
-    const baseUrl = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
-    const publicMediaUrl = `${baseUrl}/uploads/${encodeURIComponent(uploadedFile.filename)}`;
-
-    const createUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(userId)}/media`;
-    const params = new URLSearchParams();
-    params.set('access_token', token);
-    if (caption) params.set('caption', caption);
-
-    if (mediaType === 'PHOTO') {
-      params.set('image_url', publicMediaUrl);
-    } else {
-      params.set('media_type', 'REELS');
-      params.set('video_url', publicMediaUrl);
-      params.set('share_to_feed', String(shareToFeed) === 'true' ? 'true' : 'false');
-    }
-
-    const createRes = await fetch(createUrl, {
-      method: 'POST',
-      body: params
-    });
-    const createData = await createRes.json();
-
-    if (!createRes.ok || createData.error || !createData.id) {
-      return res.status(400).json({
-        error: createData.error?.message || 'Failed to create IG media container',
-        publicMediaUrl
-      });
-    }
-
-    if (mediaType !== 'PHOTO') {
-      await waitForContainerReady(apiVersion, createData.id, token);
-    }
-
-    const publishUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(userId)}/media_publish`;
-    const publishParams = new URLSearchParams();
-    publishParams.set('creation_id', createData.id);
-    publishParams.set('access_token', token);
-
-    const publishRes = await fetch(publishUrl, {
-      method: 'POST',
-      body: publishParams
-    });
-    const publishData = await publishRes.json();
-
-    if (!publishRes.ok || publishData.error || !publishData.id) {
-      return res.status(400).json({
-        error: publishData.error?.message || 'Failed to publish IG media'
-      });
-    }
-
-    return res.json({
-      id: publishData.id,
-      containerId: createData.id,
-      uploadedFile: uploadedFile.filename
+    // यहाँ अपना आगे का प्रोसेसिंग / स्टोरेज या API कॉल जोड़ें
+    return res.status(200).json({
+      ok: true,
+      slotId,
+      fileName: req.file.filename,
+      filePath: req.file.path,
+      sizeMB,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Server relay error' });
-  } finally {
-    if (uploadedFile && fs.existsSync(uploadedFile.path)) {
-      fs.unlink(uploadedFile.path, () => {});
-    }
+    console.error(`Slot ${slotId} upload error:`, err);
+    return res.status(500).json({ ok: false, error: "Server processing failed" });
   }
 });
 
-app.listen(PORT, () => {
+// Multer और अन्य एरर हैंडलर
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    return res.status(400).json({ ok: false, error: err.message });
+  }
+  console.error("Unhandled server error:", err);
+  return res.status(500).json({ ok: false, error: "Internal server error" });
+});
+
+const PORT = process.env.PORT || 3000;
+const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
 });
+
+// 2 मिनट (120 सेकंड) का टाइमआउट
+server.timeout = 120000;
+server.requestTimeout = 120000;
+server.headersTimeout = 125000;
+server.keepAliveTimeout = 125000;
