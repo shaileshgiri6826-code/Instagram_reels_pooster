@@ -6,6 +6,10 @@ const fs = require('fs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// वीडियो प्रोसेसिंग टाइम लिमिट (env से override भी कर सकते हैं)
+const MAX_STATUS_ATTEMPTS = Number(process.env.IG_POLL_MAX_ATTEMPTS || 120); // 120 attempts
+const POLL_INTERVAL_MS = Number(process.env.IG_POLL_INTERVAL_MS || 5000);     // 5 sec => ~10 min total
+
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
@@ -32,7 +36,13 @@ async function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForContainerReady(apiVersion, containerId, accessToken, maxAttempts = 20) {
+async function waitForContainerReady(
+  apiVersion,
+  containerId,
+  accessToken,
+  maxAttempts = MAX_STATUS_ATTEMPTS,
+  intervalMs = POLL_INTERVAL_MS
+) {
   for (let i = 0; i < maxAttempts; i++) {
     const statusUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(containerId)}?fields=status_code&access_token=${encodeURIComponent(accessToken)}`;
     const res = await fetch(statusUrl);
@@ -47,13 +57,16 @@ async function waitForContainerReady(apiVersion, containerId, accessToken, maxAt
       throw new Error('Instagram media processing failed');
     }
 
-    await sleep(3000);
+    await sleep(intervalMs);
   }
-  throw new Error('Media processing timed out');
+  throw new Error(`Media processing timed out after ${(maxAttempts * intervalMs) / 1000}s`);
 }
 
 app.post('/api/upload', upload.single('file'), async (req, res) => {
   const uploadedFile = req.file;
+  req.setTimeout(15 * 60 * 1000); // 15 min
+  res.setTimeout(15 * 60 * 1000); // 15 min
+
   try {
     const {
       userId,
@@ -135,6 +148,9 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
 });
+
+server.requestTimeout = 15 * 60 * 1000;
+server.headersTimeout = 16 * 60 * 1000;
